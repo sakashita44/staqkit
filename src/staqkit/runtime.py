@@ -117,17 +117,24 @@ class DataStore:
                 raise AccessError(f"テーブル {table!r} に列 {column!r} がない")
             values = list(value) if isinstance(value, list | tuple) else [value]
             self._check_visible(schema, column, values)
+            field = quote(column)
             if not isinstance(value, list | tuple):
                 if value is None:
-                    conditions.append(f"{quote(column)} IS NULL")
+                    conditions.append(f"{field} IS NULL")
                 else:
-                    conditions.append(f"{quote(column)} = ?")
+                    conditions.append(f"{field} = ?")
                     params.append(value)
             elif values:
-                conditions.append(
-                    f"{quote(column)} IN ({', '.join('?' for _ in values)})"
-                )
-                params.extend(values)
+                non_null = [v for v in values if v is not None]
+                if not non_null:
+                    conditions.append(f"{field} IS NULL")
+                    continue
+                placeholders = ", ".join("?" for _ in non_null)
+                condition = f"{field} IN ({placeholders})"
+                if len(non_null) != len(values):
+                    condition = f"({condition} OR {field} IS NULL)"
+                conditions.append(condition)
+                params.extend(non_null)
             else:
                 conditions.append("FALSE")
         if schema.role is TableRole.DATA:
@@ -169,10 +176,11 @@ class DataStore:
             for value in values:
                 if value is None:
                     continue
-                row = self._con.execute(
+                # DuckDB 2.0 で後続の query が同じ接続を使えるよう、結果を最後まで読む。
+                rows = self._con.execute(
                     f"SELECT count(*) FROM {target} WHERE {ref} = ?", [value]
-                ).fetchone()
-                if row is None or not row[0]:
+                ).fetchall()
+                if not rows or not rows[0][0]:
                     raise AccessError(
                         f"列 {column!r} の絞り込み値 {value!r} は、"
                         f"{self._plan.decl.yaml_path} から見えるキーでない"
